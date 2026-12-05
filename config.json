@@ -12,8 +12,10 @@
   "board": {
     "width": 4096,
     "height": 4096,
-    "background": [255, 255, 255, 255],
-    "initial_file": "Untitled.wb"
+    "background": [255, 255, 255, 255]
+  },
+  "universe": {
+    "initial_file": "universe.db"
   },
   "view": {
     "initial_zoom": 0.15,
@@ -42,7 +44,8 @@
   "ui": {
     "panel": [242, 242, 242, 255],
     "text": [30, 30, 30, 255],
-    "border": [175, 175, 175, 255],
+    "button": [230, 230, 230, 255],
+    "border": [115, 115, 115, 255],
     "accent": [55, 115, 210, 255]
   },
   "performance": {

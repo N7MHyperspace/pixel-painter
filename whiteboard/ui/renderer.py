@@ -53,6 +53,16 @@ void main() {
 
 _FLOATS_PER_VERTEX = 8
 _BYTES_PER_VERTEX = _FLOATS_PER_VERTEX * 4
+_UNIVERSE_TOOLBAR_BUTTONS = (
+    ("canvas_list", 12, 88, "Canvases"),
+    ("new_canvas", 94, 146, "New"),
+    ("branch", 152, 220, "Branch"),
+    ("import", 226, 280, "Import"),
+    ("export_universe", 286, 400, "Save universe"),
+    ("export_canvas", 406, 492, "Save canvas"),
+    ("open_universe", 498, 600, "Open universe"),
+    ("save", 606, 656, "Save"),
+)
 
 
 class SDLRenderer:
@@ -184,6 +194,12 @@ class SDLRenderer:
         eraser_radius: float | None = None,
         cursor_editor: bool = False,
         cursor_description: str = "",
+        universe_name: str = "",
+        canvas_name: str = "",
+        branch_name: str = "",
+        canvas_list_open: bool = False,
+        canvas_entries: list[str] | None = None,
+        canvas_list_offset: int = 0,
     ) -> None:
         width, height, drawable_width, drawable_height = self._get_dimensions()
         if width <= 0 or height <= 0 or drawable_width <= 0 or drawable_height <= 0:
@@ -219,6 +235,37 @@ class SDLRenderer:
             ui_vertices, 0, self.toolbar_height - 1, width, self.toolbar_height,
             self.config.ui["border"],
         )
+        if not cursor_editor:
+            border = self.config.ui["border"]
+            for _, left, right, _ in _UNIVERSE_TOOLBAR_BUTTONS:
+                self._add_rect(
+                    ui_vertices,
+                    left,
+                    26,
+                    right,
+                    min(49, self.toolbar_height - 2),
+                    self.config.ui["button"],
+                )
+                self._add_rect(ui_vertices, left, 26, right, 27, border)
+                self._add_rect(
+                    ui_vertices,
+                    left,
+                    min(48, self.toolbar_height - 3),
+                    right,
+                    min(49, self.toolbar_height - 2),
+                    border,
+                )
+                self._add_rect(
+                    ui_vertices, left, 26, left + 1, min(49, self.toolbar_height - 2), border
+                )
+                self._add_rect(
+                    ui_vertices,
+                    right - 1,
+                    26,
+                    right,
+                    min(49, self.toolbar_height - 2),
+                    border,
+                )
         self._draw_ui_vertices(ui_vertices)
 
         if board is not self._board_model or board.revision != self._board_revision:
@@ -290,14 +337,72 @@ class SDLRenderer:
 
         if not cursor_editor:
             self._draw_navigator(board, width, height)
-            self._draw_text(f"WhiteBoard  |  {filename}", 14, 8)
             self._draw_text(
-                f"Brush {brush_shape}  {brush_size}px     "
-                "1/2/3: pen  |  -/+: size  |  wheel: zoom  |  middle drag: pan  |  "
-                "right-drag: erase  |  Ctrl+S: save  |  C: cursor studio",
+                f"WhiteBoard  |  {universe_name or filename}  |  "
+                f"{canvas_name or 'No canvas'}  @  {branch_name or '—'}",
                 14,
-                29,
+                6,
             )
+            self._draw_text(
+                "Canvases",
+                20,
+                30,
+            )
+            for action, left, _, label in _UNIVERSE_TOOLBAR_BUTTONS[1:]:
+                self._draw_text(label, left + 6, 30)
+            self._draw_text(
+                f"Brush {brush_shape} {brush_size}px  |  1/2/3 pen  |  wheel zoom  |  "
+                "middle pan  |  right erase  |  C cursor studio",
+                674,
+                30,
+            )
+            if canvas_list_open and canvas_entries:
+                visible_count = max(
+                    1, (height - self.toolbar_height - 12) // 24
+                )
+                visible_entries = canvas_entries[
+                    canvas_list_offset : canvas_list_offset + visible_count
+                ]
+                panel = []
+                row_height = 24
+                panel_width = 360
+                panel_height = row_height * len(visible_entries) + 8
+                self._add_rect(
+                    panel, 10, self.toolbar_height + 2,
+                    10 + panel_width, self.toolbar_height + 2 + panel_height,
+                    (250, 250, 250, 250),
+                )
+                border = self.config.ui["border"]
+                self._add_rect(
+                    panel, 10, self.toolbar_height + 2,
+                    10 + panel_width, self.toolbar_height + 3, border,
+                )
+                self._add_rect(
+                    panel, 10, self.toolbar_height + 1 + panel_height,
+                    10 + panel_width, self.toolbar_height + 2 + panel_height, border,
+                )
+                self._add_rect(
+                    panel, 10, self.toolbar_height + 2,
+                    11, self.toolbar_height + 2 + panel_height,
+                    border,
+                )
+                self._add_rect(
+                    panel, 9 + panel_width, self.toolbar_height + 2,
+                    10 + panel_width, self.toolbar_height + 2 + panel_height,
+                    border,
+                )
+                self._add_rect(
+                    panel, 11, self.toolbar_height + 2,
+                    13, self.toolbar_height + 2 + panel_height,
+                    self.config.ui["accent"],
+                )
+                self._draw_ui_vertices(panel)
+                for index, entry in enumerate(visible_entries):
+                    self._draw_text(
+                        entry,
+                        20,
+                        self.toolbar_height + 6 + index * row_height,
+                    )
         else:
             self._draw_text(f"Cursor Studio  |  {filename}", 14, 8)
             self._draw_text(
@@ -309,6 +414,33 @@ class SDLRenderer:
         if self._gpu_timing:
             GL.glEndQuery(GL.GL_TIME_ELAPSED)
         sdl2.SDL_GL_SwapWindow(self.window)
+
+    @staticmethod
+    def toolbar_action_at(x: int, y: int) -> str | None:
+        if not 26 <= y < 50:
+            return None
+        return next(
+            (
+                action
+                for action, left, right, _ in _UNIVERSE_TOOLBAR_BUTTONS
+                if left <= x < right
+            ),
+            None,
+        )
+
+    def canvas_list_item_at(
+        self, x: int, y: int, count: int, offset: int = 0
+    ) -> int | None:
+        first_y = self.toolbar_height + 6
+        row_height = 24
+        row = (y - first_y) // row_height
+        visible_count = max(1, (self.window_height - self.toolbar_height - 12) // 24)
+        if (
+            20 <= x < 370
+            and first_y <= y < first_y + min(count - offset, visible_count) * row_height
+        ):
+            return int(offset + row)
+        return None
 
     def enable_gpu_timing(self) -> None:
         self._gpu_timing = True
@@ -783,12 +915,12 @@ class SDLRenderer:
         texture, width, height = texture_info
         vertices = []
         color = (255, 255, 255, 255)
-        self._add_vertex(vertices, x, y, color, 0, 1)
-        self._add_vertex(vertices, x + width, y, color, 1, 1)
-        self._add_vertex(vertices, x + width, y + height, color, 1, 0)
-        self._add_vertex(vertices, x, y, color, 0, 1)
-        self._add_vertex(vertices, x + width, y + height, color, 1, 0)
-        self._add_vertex(vertices, x, y + height, color, 0, 0)
+        self._add_vertex(vertices, x, y, color, 0, 0)
+        self._add_vertex(vertices, x + width, y, color, 1, 0)
+        self._add_vertex(vertices, x + width, y + height, color, 1, 1)
+        self._add_vertex(vertices, x, y, color, 0, 0)
+        self._add_vertex(vertices, x + width, y + height, color, 1, 1)
+        self._add_vertex(vertices, x, y + height, color, 0, 1)
         self._upload(self.ui_vbo, vertices)
         GL.glUniform1i(
             GL.glGetUniformLocation(self.program, "u_textured"), GL.GL_TRUE

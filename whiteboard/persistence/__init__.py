@@ -1,1 +1,1 @@
-"""SQLite-backed .wb document storage."""
+"""SQLite-backed canvas-document and universe storage."""

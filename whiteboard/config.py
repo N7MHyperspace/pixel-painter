@@ -9,6 +9,19 @@ from pathlib import Path
 from typing import Any
 
 
+WCAG_TEXT_CONTRAST_MINIMUM = 4.5
+WCAG_UI_CONTRAST_MINIMUM = 3.0
+
+
+DEFAULT_UI_CONFIG = {
+    "panel": [242, 242, 242, 255],
+    "text": [30, 30, 30, 255],
+    "button": [230, 230, 230, 255],
+    "border": [115, 115, 115, 255],
+    "accent": [55, 115, 210, 255],
+}
+
+
 DEFAULT_PERFORMANCE_CONFIG = {
     "benchmark_strokes": 20,
     "benchmark_points_per_stroke": 256,
@@ -35,6 +48,10 @@ DEFAULT_STROKE_DELETER_CONFIG = {
     "radius": 16.0,
 }
 
+DEFAULT_UNIVERSE_CONFIG = {
+    "initial_file": "universe.db",
+}
+
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -43,6 +60,9 @@ class AppConfig:
     view: dict[str, Any]
     brush: dict[str, Any]
     ui: dict[str, Any]
+    universe: dict[str, Any] = field(
+        default_factory=lambda: dict(DEFAULT_UNIVERSE_CONFIG)
+    )
     performance: dict[str, Any] = field(
         default_factory=lambda: dict(DEFAULT_PERFORMANCE_CONFIG)
     )
@@ -66,8 +86,12 @@ class AppConfig:
                 f"Configuration '{path}' must contain window, board, view, brush, and ui objects."
             )
 
-        cls._validate(data)
-        sections = {section: data[section] for section in required}
+        validated_data = {
+            **data,
+            "ui": {**DEFAULT_UI_CONFIG, **data["ui"]},
+        }
+        cls._validate(validated_data)
+        sections = {section: validated_data[section] for section in required}
         sections["stroke_deleter"] = {
             **DEFAULT_STROKE_DELETER_CONFIG,
             **data.get("stroke_deleter", {}),
@@ -75,6 +99,18 @@ class AppConfig:
         sections["performance"] = data.get(
             "performance", dict(DEFAULT_PERFORMANCE_CONFIG)
         )
+        universe = data.get("universe", DEFAULT_UNIVERSE_CONFIG)
+        initial_universe = (
+            universe.get("initial_file", DEFAULT_UNIVERSE_CONFIG["initial_file"])
+            if isinstance(universe, dict)
+            else None
+        )
+        if not isinstance(initial_universe, str) or not initial_universe.strip():
+            raise ValueError("Configuration section 'universe' must define a text initial_file.")
+        sections["universe"] = {
+            **DEFAULT_UNIVERSE_CONFIG,
+            **universe,
+        }
         return cls(**sections)
 
     @staticmethod
@@ -155,7 +191,7 @@ class AppConfig:
         for section, names in {
             "board": ("background",),
             "brush": ("color",),
-            "ui": ("panel", "text", "border", "accent"),
+            "ui": tuple(DEFAULT_UI_CONFIG),
         }.items():
             for name in names:
                 color = data[section].get(name)
@@ -165,6 +201,51 @@ class AppConfig:
                     or any(not isinstance(channel, int) or not 0 <= channel <= 255 for channel in color)
                 ):
                     raise ValueError(f"{section}.{name} must be an RGBA array of four byte values.")
+        ui = data["ui"]
+        for foreground, background, minimum, label in (
+            (
+                ui["text"],
+                ui["panel"],
+                WCAG_TEXT_CONTRAST_MINIMUM,
+                "ui.text on ui.panel",
+            ),
+            (
+                ui["text"],
+                ui["button"],
+                WCAG_TEXT_CONTRAST_MINIMUM,
+                "ui.text on ui.button",
+            ),
+            (
+                ui["border"],
+                ui["panel"],
+                WCAG_UI_CONTRAST_MINIMUM,
+                "ui.border against ui.panel",
+            ),
+            (
+                ui["border"],
+                ui["button"],
+                WCAG_UI_CONTRAST_MINIMUM,
+                "ui.border against ui.button",
+            ),
+            (
+                (*ui["accent"][:3], 220),
+                (250, 250, 250, 255),
+                WCAG_UI_CONTRAST_MINIMUM,
+                "translucent ui.accent marker against the canvas workspace",
+            ),
+            (
+                (*ui["accent"][:3], 230),
+                (255, 255, 255, 255),
+                WCAG_UI_CONTRAST_MINIMUM,
+                "translucent ui.accent outline against white canvas surfaces",
+            ),
+        ):
+            actual = contrast_ratio(foreground, background)
+            if actual < minimum:
+                raise ValueError(
+                    f"{label} contrast is {actual:.2f}:1; "
+                    f"WCAG 2.2 AA requires at least {minimum:.1f}:1."
+                )
         presets = data["brush"].get("pen_presets")
         if not isinstance(presets, list) or not presets:
             raise ValueError("brush.pen_presets must be a non-empty array of RGBA colors.")
@@ -175,3 +256,46 @@ class AppConfig:
                 or any(not isinstance(channel, int) or not 0 <= channel <= 255 for channel in color)
             ):
                 raise ValueError("Each brush.pen_presets entry must contain four byte values.")
+
+
+def contrast_ratio(
+    foreground: tuple[int, ...] | list[int],
+    background: tuple[int, ...] | list[int],
+) -> float:
+    """Calculate WCAG contrast after alpha-compositing over the supplied background."""
+    opaque_background = _composite(foreground=background, background=(255, 255, 255))
+    opaque_foreground = _composite(
+        foreground=foreground, background=opaque_background
+    )
+    foreground_luminance = _relative_luminance(opaque_foreground)
+    background_luminance = _relative_luminance(opaque_background)
+    lighter = max(foreground_luminance, background_luminance)
+    darker = min(foreground_luminance, background_luminance)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _composite(
+    foreground: tuple[int, ...] | list[int],
+    background: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    alpha = foreground[3] / 255 if len(foreground) > 3 else 1.0
+    return tuple(
+        foreground[index] * alpha + background[index] * (1 - alpha)
+        for index in range(3)
+    )
+
+
+def _relative_luminance(color: tuple[float, float, float]) -> float:
+    channels = []
+    for channel in color:
+        normalized = channel / 255
+        channels.append(
+            normalized / 12.92
+            if normalized <= 0.04045
+            else ((normalized + 0.055) / 1.055) ** 2.4
+        )
+    return (
+        0.2126 * channels[0]
+        + 0.7152 * channels[1]
+        + 0.0722 * channels[2]
+    )

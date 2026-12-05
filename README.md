@@ -1,23 +1,41 @@
 # WhiteBoard
 
-WhiteBoard is a resizable SDL2/OpenGL pixel-brush drawing application. Documents
-use the `.wb` extension and are SQLite databases containing board metadata, brush
-strokes, and their board-coordinate points.
+WhiteBoard is a resizable SDL2/OpenGL pixel-brush drawing application. A
+`universe.db` SQLite database contains named canvases and their timeline branches.
+Each branch preserves a standalone `.wb` SQLite canvas document, including its
+board, strokes, application state, and rewind history.
 
 ## Run
 
 Python 3.10+, SDL2, and an OpenGL 3.3-compatible GPU/driver are required.
-Install the Python dependencies and start the app:
+Install the Python dependencies and start the app. `pysdl2-dll` supplies SDL2
+and SDL2_ttf binaries on Windows. NumPy is optional for PyOpenGL and is not
+required by WhiteBoard:
 
 ```powershell
 python -m pip install -r requirements.txt
 python main.py
-python main.py "C:\path\to\drawing.wb"
+python main.py "C:\path\to\universe.db"
 ```
 
+On Windows, use standard CPython rather than an MSYS Python environment so pip
+can install the Windows `pysdl2-dll` wheel (which provides SDL2_ttf). For example:
+
+```powershell
+py -3.12 -m venv .venv-win
+.\.venv-win\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv-win\Scripts\python.exe main.py
+```
+
+If `py` is not recognized, install standard CPython from
+<https://www.python.org/downloads/windows/> and replace `py -3.12` above with
+the full path to its `python.exe`, for example
+`"C:\Path\To\Python312\python.exe" -m venv .venv-win`.
+
 The app loads defaults from `config.json` (or another file passed with
-`--config`). A missing document is created using the configured board dimensions;
-existing documents retain their stored dimensions and content.
+`--config`). The configured universe starts empty. Create a canvas or import a
+standalone `.wb` canvas or another WhiteBoard universe. Existing `.wb` files are
+imported as canvases without modifying their source.
 
 ## Controls
 
@@ -33,13 +51,26 @@ existing documents retain their stored dimensions and content.
 - `1`, `2`, `3`: select the first three configured pen presets
 - `-` / `+`: decrease or increase brush size
 - `B`: toggle round/square brush
-- `Ctrl+S`: save; `Esc`: close
+- `Ctrl+N`: create a blank canvas
+- `Ctrl+B`: branch the active canvas, preserving its current timeline
+- `Ctrl+I`: append a `.wb` canvas or a selected branch from another universe
+- `Ctrl+O`: open another universe
+- `Ctrl+S`: save; `Ctrl+Shift+S`: save the active canvas as a standalone universe
+- `Ctrl+E`: export the active canvas as a standalone `.wb` file
+- `Esc`: close
+
+The toolbar provides the canvas/branch picker, canvas creation and branching,
+canvas import, standalone canvas/universe export, universe opening, and save.
+Scroll inside the picker to reach additional canvases and branches. A branch is
+a preserved copy of the active canvas state; edits on the new branch do not
+change its parent. Timeline merging and stroke-level conflict selection are not
+implemented yet.
 
 ## Architecture
 
 - `main.py`: process entry point only
 - `whiteboard/domain`: SDL-independent board, brush, and stroke rules
-- `whiteboard/persistence`: SQLite `.wb` document repository
+- `whiteboard/persistence`: SQLite `.wb` document and `universe.db` repositories
 - `whiteboard/ui`: OpenGL rendering plus SDL2 window/input integration
 - `whiteboard/app.py`: event-loop orchestration and adapter wiring
 - `whiteboard/config.py` plus `config.json`: validated application defaults
@@ -49,9 +80,11 @@ SQLite repository`; the OpenGL renderer reads the model and maps board coordinat
 to the current viewport. The domain never imports SDL2, OpenGL, or SQLite. Each
 stroke contains its ordered path pieces and brush settings, and the renderer joins
 those pieces into one continuous mesh. Later pen changes do not alter existing marks.
-The repository stores board dimensions/background, ordered strokes, and ordered
-points, plus application state and the persistent event history, in one transaction
-per save. The navigator is an overview of the entire
+Each canvas branch is stored as a self-contained `.wb` document within the
+universe database, so its board, application state, and event history remain
+independent. The universe tracks canvas names, branch ancestry, and the active
+selection. Import appends a copy; exporting as a universe creates a shareable
+database containing the selected canvas branch. The navigator is an overview of the entire
 bounded board and indicates the current viewport; zoom and pan affect only the
 view, never stored drawing coordinates. OpenGL 3.3 shaders and vertex buffers batch
 saved stroke geometry for GPU rendering; board geometry is re-uploaded only after
@@ -60,10 +93,18 @@ stores it in the document's application state, never on the drawing board.
 
 Window startup mode, dimensions, board bounds, brush presets and limits, zoom
 limits, navigator size, toolbar height, and UI palette are loaded from
-`config.json`. The stroke deleter radius is configured in board pixels under
+`config.json`. The initial universe path is `universe.initial_file`. The stroke
+deleter radius is configured in board pixels under
 `stroke_deleter.radius`. An erase that cuts through a stroke creates separate
 strokes on either side and releases the current target. Invalid or incomplete
 settings are reported at startup rather than silently replaced.
+
+The interface palette follows WCAG 2.2 AA contrast thresholds: normal text must
+reach 4.5:1 against its surface, and control boundaries/indicators must reach
+3:1. Startup configuration validation checks text against panel and button
+surfaces, borders against both surfaces, and translucent accent indicators over
+the canvas workspace and white canvas. `tests/test_ui_contrast.py` verifies the thresholds and that
+low-contrast text palettes are rejected.
 
 ## Custom cursors
 

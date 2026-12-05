@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import sqlite3
 import sys
+import tempfile
 from ctypes import byref, c_int
 from copy import deepcopy
 from pathlib import Path
@@ -21,6 +22,7 @@ from whiteboard.domain.cursors import (
     rasterize_cursor,
 )
 from whiteboard.persistence.document import Document
+from whiteboard.persistence.universe import Universe
 from whiteboard.ui.renderer import SDLRenderer
 
 
@@ -29,9 +31,94 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def _arguments():
     parser = argparse.ArgumentParser(description="WhiteBoard SDL2 drawing application")
-    parser.add_argument("document", nargs="?", help="SQLite .wb document to open or create")
+    parser.add_argument(
+        "document",
+        nargs="?",
+        help="SQLite universe database to open (or a legacy .wb canvas to import)",
+    )
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     return parser.parse_args()
+
+
+def _dialog_root():
+    try:
+        import tkinter as tk
+    except ImportError as error:
+        raise RuntimeError("The file and naming dialogs require Tk support.") from error
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        raise RuntimeError("Unable to initialize the native file and naming dialogs.") from error
+    root.withdraw()
+    return root
+
+
+def _ask_name(title: str, prompt: str, initial_value: str = "") -> str | None:
+    root = _dialog_root()
+    try:
+        import tkinter as tk
+        from tkinter import simpledialog
+
+        try:
+            value = simpledialog.askstring(
+                title, prompt, initialvalue=initial_value, parent=root
+            )
+        except tk.TclError as error:
+            raise RuntimeError("Unable to display the naming dialog.") from error
+        return value.strip() if value and value.strip() else None
+    finally:
+        root.destroy()
+
+
+def _choose_file(
+    title: str, save: bool, filetypes: tuple[tuple[str, str], ...], suffix: str
+) -> Path | None:
+    root = _dialog_root()
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        chooser = filedialog.asksaveasfilename if save else filedialog.askopenfilename
+        options = {
+            "parent": root,
+            "title": title,
+            "filetypes": filetypes,
+        }
+        if save:
+            options["defaultextension"] = suffix
+        try:
+            chosen = chooser(**options)
+        except tk.TclError as error:
+            raise RuntimeError("Unable to display the file selection dialog.") from error
+        return Path(chosen) if chosen else None
+    finally:
+        root.destroy()
+
+
+def _choose_imported_canvas(source: Universe) -> tuple[str, str] | None:
+    canvases = source.canvases()
+    choices: list[tuple[str, str]] = []
+    lines = []
+    for canvas in canvases:
+        for branch in source.branches(canvas.id):
+            choices.append((canvas.id, branch.id))
+            lines.append(f"{len(choices)}. {canvas.name} — {branch.name}")
+    if not choices:
+        return None
+    root = _dialog_root()
+    try:
+        from tkinter import simpledialog
+
+        selection = simpledialog.askinteger(
+            "Import canvas",
+            "Choose a canvas branch to append:\n\n" + "\n".join(lines),
+            minvalue=1,
+            maxvalue=len(choices),
+            parent=root,
+        )
+    finally:
+        root.destroy()
+    return choices[selection - 1] if selection is not None else None
 
 
 def _eraser_area_contains(presenter: SDLRenderer, x: int, y: int) -> bool:
@@ -180,19 +267,40 @@ def _restore_window_state(window, state: dict) -> None:
 def main() -> int:
     args = _arguments()
     document = None
+    universe = None
+    temporary_documents = None
     saved_application_state = None
+    active_canvas_id = None
+    active_branch_id = None
     try:
         config = AppConfig.load(args.config)
-        configured_file = Path(config.board["initial_file"])
-        document_path = Path(args.document) if args.document else configured_file
-        if not document_path.is_absolute():
-            document_path = ROOT / document_path
-        document_path.parent.mkdir(parents=True, exist_ok=True)
+        configured_universe = Path(config.universe["initial_file"])
+        if not configured_universe.is_absolute():
+            configured_universe = ROOT / configured_universe
+        requested_path = Path(args.document) if args.document else configured_universe
+        if not requested_path.is_absolute():
+            requested_path = ROOT / requested_path
+        legacy_canvas_path = (
+            requested_path if requested_path.suffix.lower() == ".wb" else None
+        )
+        universe_path = configured_universe if legacy_canvas_path else requested_path
+        universe_path.parent.mkdir(parents=True, exist_ok=True)
         default_board = Board(
             int(config.board["width"]),
             int(config.board["height"]),
             tuple(config.board["background"]),
         )
+        universe = Universe(universe_path)
+        if legacy_canvas_path is not None:
+            universe.import_canvas_file(legacy_canvas_path)
+        temporary_documents = tempfile.TemporaryDirectory(prefix="whiteboard-")
+        document_path = Path(temporary_documents.name) / "active.wb"
+        selection = universe.active_selection()
+        if selection is not None:
+            active_canvas_id, active_branch_id = selection
+            document_path.write_bytes(
+                universe.load_document(active_canvas_id, active_branch_id)
+            )
         document = Document(document_path)
         board = document.load_or_create(default_board)
         saved_application_state = document.load_application_state() or {}
@@ -200,6 +308,10 @@ def main() -> int:
         print(f"WhiteBoard startup failed: {error}", file=sys.stderr)
         if document:
             document.close()
+        if universe:
+            universe.close()
+        if temporary_documents:
+            temporary_documents.cleanup()
         return 1
 
     window = None
@@ -319,6 +431,8 @@ def main() -> int:
         sdl2.SDL_ShowCursor(sdl2.SDL_ENABLE)
         sdl2.SDL_SetCursor(cursor_handles["pen"])
         current_cursor_state = "pen"
+        canvas_picker_open = False
+        canvas_list_offset = 0
 
         def capture_application_state() -> dict:
             view_state = {
@@ -341,6 +455,16 @@ def main() -> int:
                 "window": _window_state(window),
                 "current_stroke": _stroke_to_state(current_stroke),
             }
+
+        def persist_active_document() -> None:
+            application_state = capture_application_state()
+            document.save(board, application_state)
+            if active_canvas_id is not None and active_branch_id is not None:
+                universe.save_document(
+                    active_canvas_id,
+                    active_branch_id,
+                    document_path.read_bytes(),
+                )
 
         def restore_application_state(state: dict) -> None:
             nonlocal brush_size, cursor_brush_size, brush_color, brush_shape, current_stroke
@@ -391,9 +515,253 @@ def main() -> int:
                 sdl2.SDL_FreeCursor(handle)
             cursor_handles = new_handles
 
+        def _replace_active_document(canvas_id: str, branch_id: str) -> None:
+            nonlocal document, board, active_canvas_id, active_branch_id
+            nonlocal saved_application_state, panning, eraser_active
+            nonlocal cursor_eraser_active, eraser_position, last_eraser_position
+            nonlocal eraser_working_stroke, cursor_eraser_position
+            nonlocal cursor_eraser_previous, cursor_eraser_working_stroke
+            nonlocal pan_event_group_id, draw_event_group_id
+            nonlocal board_event_group_id, eraser_event_group_id
+            nonlocal current_stroke, cursor_current_stroke, cursor_editor_open
+            nonlocal cursor_artwork, cursor_editor_board, selected_cursor_state
+            nonlocal cursor_editor_view, brush_size, cursor_brush_size
+            nonlocal brush_color, brush_shape, main_view_state
+            document.close()
+            document_path.write_bytes(universe.load_document(canvas_id, branch_id))
+            document = Document(document_path)
+            board = document.load_or_create(default_board)
+            active_canvas_id, active_branch_id = canvas_id, branch_id
+            saved_application_state = document.load_application_state() or {}
+            if saved_application_state:
+                restore_application_state(saved_application_state)
+            else:
+                current_stroke = None
+                cursor_current_stroke = None
+                cursor_editor_open = False
+                cursor_artwork = {}
+                selected_cursor_state = "pen"
+                cursor_editor_board = _cursor_board(cursor_artwork, selected_cursor_state)
+                cursor_editor_view = {
+                    "scale": 8.0,
+                    "offset_x": 0.0,
+                    "offset_y": 0.0,
+                }
+                brush_size = int(config.brush["size"])
+                cursor_brush_size = 1
+                brush_color = tuple(config.brush["color"])
+                brush_shape = str(config.brush["shape"])
+                presenter.scale = float(config.view["initial_zoom"])
+                presenter.center_on(board, board.width / 2, board.height / 2)
+                main_view_state = {
+                    "scale": presenter.scale,
+                    "offset_x": presenter.offset_x,
+                    "offset_y": presenter.offset_y,
+                }
+                _refresh_cursor_handles()
+            panning = False
+            eraser_active = False
+            cursor_eraser_active = False
+            eraser_position = None
+            last_eraser_position = None
+            eraser_working_stroke = None
+            cursor_eraser_position = None
+            cursor_eraser_previous = None
+            cursor_eraser_working_stroke = None
+            pan_event_group_id = None
+            draw_event_group_id = None
+            board_event_group_id = None
+            eraser_event_group_id = None
+            document.begin_application_session(board, capture_application_state())
+
+        def switch_branch(canvas_id: str, branch_id: str) -> None:
+            if active_canvas_id == canvas_id and active_branch_id == branch_id:
+                return
+            if current_stroke:
+                commit_current_stroke()
+            if cursor_editor_open:
+                commit_cursor_stroke()
+            if cursor_eraser_active:
+                finish_cursor_art_event()
+            end_board_event_group()
+            persist_active_document()
+            universe.select(canvas_id, branch_id)
+            _replace_active_document(canvas_id, branch_id)
+
+        def create_canvas(name: str) -> None:
+            nonlocal document, board, active_canvas_id, active_branch_id
+            nonlocal saved_application_state, current_stroke
+            nonlocal cursor_artwork, cursor_current_stroke
+            nonlocal selected_cursor_state, cursor_editor_board
+            nonlocal brush_size, cursor_brush_size, brush_color, brush_shape
+            nonlocal panning, eraser_active, cursor_eraser_active
+            nonlocal pan_event_group_id, eraser_position, last_eraser_position
+            nonlocal eraser_working_stroke, cursor_eraser_position
+            nonlocal cursor_eraser_previous, cursor_eraser_working_stroke
+            if cursor_editor_open:
+                toggle_cursor_editor()
+            if current_stroke:
+                commit_current_stroke()
+            if cursor_eraser_active:
+                finish_cursor_art_event()
+            panning = False
+            eraser_active = False
+            cursor_eraser_active = False
+            pan_event_group_id = None
+            eraser_position = None
+            last_eraser_position = None
+            eraser_working_stroke = None
+            cursor_eraser_position = None
+            cursor_eraser_previous = None
+            cursor_eraser_working_stroke = None
+            end_board_event_group()
+            persist_active_document()
+            document.close()
+            document_path.unlink(missing_ok=True)
+            document = Document(document_path)
+            board = document.load_or_create(default_board)
+            current_stroke = None
+            saved_application_state = {}
+            cursor_artwork = {}
+            cursor_current_stroke = None
+            selected_cursor_state = "pen"
+            cursor_editor_board = _cursor_board(cursor_artwork, selected_cursor_state)
+            brush_size = int(config.brush["size"])
+            cursor_brush_size = 1
+            brush_color = tuple(config.brush["color"])
+            brush_shape = str(config.brush["shape"])
+            _refresh_cursor_handles()
+            presenter.center_on(board, board.width / 2, board.height / 2)
+            application_state = capture_application_state()
+            document.begin_application_session(board, application_state)
+            document.save(board, application_state)
+            active_canvas_id, active_branch_id = universe.create_canvas(
+                name, document_path.read_bytes()
+            )
+
+        def create_canvas_branch(name: str) -> None:
+            nonlocal active_branch_id, panning, pan_event_group_id
+            if active_canvas_id is None or active_branch_id is None:
+                return
+            if current_stroke:
+                commit_current_stroke()
+            panning = False
+            pan_event_group_id = None
+            end_board_event_group()
+            persist_active_document()
+            active_branch_id = universe.create_branch(
+                active_canvas_id,
+                active_branch_id,
+                name,
+                document_path.read_bytes(),
+            )
+            document.begin_application_session(board, capture_application_state())
+            persist_active_document()
+
+        def import_canvas(source_path: Path) -> None:
+            if source_path.suffix.lower() == ".wb":
+                canvas_id, branch_id = universe.import_canvas_file(source_path)
+            elif source_path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+                source_universe = Universe(source_path)
+                try:
+                    selected = _choose_imported_canvas(source_universe)
+                    if selected is None:
+                        return
+                    canvas_id, branch_id = universe.import_canvas_branch(
+                        source_universe, selected[0], selected[1]
+                    )
+                finally:
+                    source_universe.close()
+            else:
+                raise ValueError("Choose a .wb canvas or a WhiteBoard universe database.")
+            if active_canvas_id is not None:
+                if current_stroke:
+                    commit_current_stroke()
+                persist_active_document()
+            _replace_active_document(canvas_id, branch_id)
+
+        def switch_universe(path: Path) -> None:
+            nonlocal universe, universe_path, active_canvas_id, active_branch_id
+            nonlocal document, board, saved_application_state
+            nonlocal current_stroke, cursor_current_stroke, cursor_editor_open
+            nonlocal cursor_artwork, cursor_editor_board, selected_cursor_state
+            nonlocal brush_size, cursor_brush_size, brush_color, brush_shape
+            nonlocal cursor_editor_view, main_view_state
+            nonlocal panning, eraser_active, cursor_eraser_active
+            nonlocal eraser_position, last_eraser_position
+            nonlocal cursor_eraser_position, cursor_eraser_previous
+            nonlocal eraser_working_stroke, cursor_eraser_working_stroke
+            if path.resolve() == universe_path.resolve():
+                return
+            if current_stroke:
+                commit_current_stroke()
+            if cursor_editor_open:
+                commit_cursor_stroke()
+            if cursor_eraser_active:
+                finish_cursor_art_event()
+            end_board_event_group()
+            persist_active_document()
+            next_universe = Universe(path)
+            old_universe = universe
+            selection = next_universe.active_selection()
+            universe = next_universe
+            universe_path = path
+            if selection is None:
+                document.close()
+                document_path.unlink(missing_ok=True)
+                document = Document(document_path)
+                board = document.load_or_create(default_board)
+                active_canvas_id = None
+                active_branch_id = None
+                saved_application_state = {}
+                current_stroke = None
+                cursor_current_stroke = None
+                cursor_editor_open = False
+                cursor_artwork = {}
+                selected_cursor_state = "pen"
+                cursor_editor_board = _cursor_board(cursor_artwork, selected_cursor_state)
+                panning = False
+                eraser_active = False
+                cursor_eraser_active = False
+                eraser_position = None
+                last_eraser_position = None
+                cursor_eraser_position = None
+                cursor_eraser_previous = None
+                eraser_working_stroke = None
+                cursor_eraser_working_stroke = None
+                brush_size = int(config.brush["size"])
+                cursor_brush_size = 1
+                brush_color = tuple(config.brush["color"])
+                brush_shape = str(config.brush["shape"])
+                cursor_editor_view = {
+                    "scale": 8.0,
+                    "offset_x": 0.0,
+                    "offset_y": 0.0,
+                }
+                presenter.scale = float(config.view["initial_zoom"])
+                presenter.center_on(board, board.width / 2, board.height / 2)
+                main_view_state = {
+                    "scale": presenter.scale,
+                    "offset_x": presenter.offset_x,
+                    "offset_y": presenter.offset_y,
+                }
+                _refresh_cursor_handles()
+            else:
+                _replace_active_document(*selection)
+            old_universe.close()
+
+        def universe_canvas_entries() -> list[tuple[str, str, str]]:
+            entries = []
+            for canvas in universe.canvases():
+                for branch in universe.branches(canvas.id):
+                    entries.append(
+                        (canvas.id, branch.id, f"{canvas.name}  —  {branch.name}")
+                    )
+            return entries
+
         presenter.render(
             cursor_editor_board if cursor_editor_open else board,
-            f"{selected_cursor_state} cursor" if cursor_editor_open else document_path.name,
+            f"{selected_cursor_state} cursor" if cursor_editor_open else universe_path.name,
             cursor_brush_size if cursor_editor_open else brush_size,
             brush_shape,
             cursor_current_stroke if cursor_editor_open else current_stroke,
@@ -403,6 +771,22 @@ def main() -> int:
                 for state, _, description in CURSOR_STATES
                 if state == selected_cursor_state
             ),
+            universe_name=universe_path.name,
+            canvas_name=(
+                universe.canvas_name(active_canvas_id)
+                if active_canvas_id is not None
+                else ""
+            ),
+            branch_name=(
+                universe.branch_name(active_branch_id)
+                if active_branch_id is not None
+                else ""
+            ),
+            canvas_list_open=canvas_picker_open,
+            canvas_entries=[
+                entry[2] for entry in universe_canvas_entries()
+            ],
+            canvas_list_offset=canvas_list_offset,
         )
         document.begin_application_session(board, capture_application_state())
         panning = False
@@ -661,12 +1045,94 @@ def main() -> int:
                     key = event.key.keysym.sym
                     modifiers = event.key.keysym.mod
                     if key == sdl2.SDLK_ESCAPE:
-                        if cursor_editor_open:
+                        if canvas_picker_open and not cursor_editor_open:
+                            canvas_picker_open = False
+                        elif cursor_editor_open:
                             toggle_cursor_editor()
                         else:
                             running = False
                     elif key == sdl2.SDLK_s and modifiers & sdl2.KMOD_CTRL:
-                        document.save(board, capture_application_state())
+                        if modifiers & sdl2.KMOD_SHIFT:
+                            if active_canvas_id is None or active_branch_id is None:
+                                continue
+                            destination = _choose_file(
+                                "Save canvas as a universe",
+                                True,
+                                (("WhiteBoard universe", "*.db"),),
+                                ".db",
+                            )
+                            if destination is not None:
+                                persist_active_document()
+                                universe.export_canvas_universe(
+                                    destination, active_canvas_id, active_branch_id
+                                )
+                        else:
+                            persist_active_document()
+                    elif (
+                        modifiers & sdl2.KMOD_CTRL
+                        and key == sdl2.SDLK_n
+                        and not event.key.repeat
+                    ):
+                        name = _ask_name("Create canvas", "Canvas name:")
+                        if name:
+                            create_canvas(name)
+                    elif (
+                        modifiers & sdl2.KMOD_CTRL
+                        and key == sdl2.SDLK_b
+                        and not event.key.repeat
+                        and active_canvas_id is not None
+                    ):
+                        name = _ask_name("Create branch", "Branch name:")
+                        if name:
+                            create_canvas_branch(name)
+                    elif (
+                        modifiers & sdl2.KMOD_CTRL
+                        and key == sdl2.SDLK_i
+                        and not event.key.repeat
+                    ):
+                        source = _choose_file(
+                            "Append canvas or universe",
+                            False,
+                            (
+                                ("WhiteBoard canvases and universes", "*.wb *.db"),
+                                ("WhiteBoard canvas", "*.wb"),
+                                ("Universe database", "*.db"),
+                            ),
+                            ".wb",
+                        )
+                        if source is not None:
+                            import_canvas(source)
+                    elif (
+                        modifiers & sdl2.KMOD_CTRL
+                        and key == sdl2.SDLK_o
+                        and not event.key.repeat
+                    ):
+                        selected_universe = _choose_file(
+                            "Open universe",
+                            False,
+                            (("WhiteBoard universe", "*.db"),),
+                            ".db",
+                        )
+                        if selected_universe is not None:
+                            switch_universe(selected_universe)
+                    elif (
+                        modifiers & sdl2.KMOD_CTRL
+                        and key == sdl2.SDLK_e
+                        and not event.key.repeat
+                        and active_canvas_id is not None
+                        and active_branch_id is not None
+                    ):
+                        destination = _choose_file(
+                            "Save canvas as a standalone .wb file",
+                            True,
+                            (("WhiteBoard canvas", "*.wb"),),
+                            ".wb",
+                        )
+                        if destination is not None:
+                            persist_active_document()
+                            universe.export_canvas_file(
+                                destination, active_canvas_id, active_branch_id
+                            )
                     elif key == sdl2.SDLK_z and not event.key.repeat:
                         if cursor_editor_open:
                             if cursor_eraser_active:
@@ -701,6 +1167,7 @@ def main() -> int:
                         application_state = capture_application_state()
                         if document.rewind(board, application_state):
                             restore_application_state(application_state)
+                            persist_active_document()
                             eraser_working_stroke = None
                             last_eraser_position = eraser_position
                             latest_window_state = _window_state(window)
@@ -815,6 +1282,24 @@ def main() -> int:
                         )
                 elif event.type == sdl2.SDL_MOUSEWHEEL:
                     if event.wheel.y:
+                        if canvas_picker_open and not cursor_editor_open:
+                            visible_count = max(
+                                1,
+                                (
+                                    presenter.window_height
+                                    - presenter.toolbar_height
+                                    - 12
+                                )
+                                // 24,
+                            )
+                            maximum_offset = max(
+                                0, len(universe_canvas_entries()) - visible_count
+                            )
+                            canvas_list_offset = min(
+                                maximum_offset,
+                                max(0, canvas_list_offset - event.wheel.y),
+                            )
+                            continue
                         mouse_x, mouse_y = c_int(), c_int()
                         sdl2.SDL_GetMouseState(byref(mouse_x), byref(mouse_y))
                         x, y = mouse_x.value, mouse_y.value
@@ -831,6 +1316,82 @@ def main() -> int:
                         record_state_change(group_id, before_view)
                 elif event.type == sdl2.SDL_MOUSEBUTTONDOWN:
                     x, y = event.button.x, event.button.y
+                    if (
+                        event.button.button == sdl2.SDL_BUTTON_LEFT
+                        and not cursor_editor_open
+                    ):
+                        if canvas_picker_open:
+                            entries = universe_canvas_entries()
+                            selected_index = presenter.canvas_list_item_at(
+                                x, y, len(entries), canvas_list_offset
+                            )
+                            if selected_index is not None:
+                                canvas_id, branch_id, _ = entries[selected_index]
+                                switch_branch(canvas_id, branch_id)
+                            canvas_picker_open = False
+                            continue
+                        if y < presenter.toolbar_height:
+                            action = presenter.toolbar_action_at(x, y)
+                            if action == "canvas_list":
+                                canvas_picker_open = True
+                                canvas_list_offset = 0
+                            elif action == "new_canvas":
+                                name = _ask_name("Create canvas", "Canvas name:")
+                                if name:
+                                    create_canvas(name)
+                            elif action == "branch" and active_canvas_id is not None:
+                                name = _ask_name("Create branch", "Branch name:")
+                                if name:
+                                    create_canvas_branch(name)
+                            elif action == "import":
+                                source = _choose_file(
+                                    "Append canvas or universe",
+                                    False,
+                                    (
+                                        ("WhiteBoard canvases and universes", "*.wb *.db"),
+                                        ("WhiteBoard canvas", "*.wb"),
+                                        ("Universe database", "*.db"),
+                                    ),
+                                    ".wb",
+                                )
+                                if source is not None:
+                                    import_canvas(source)
+                            elif action == "export_universe" and active_canvas_id is not None:
+                                destination = _choose_file(
+                                    "Save canvas as a universe",
+                                    True,
+                                    (("WhiteBoard universe", "*.db"),),
+                                    ".db",
+                                )
+                                if destination is not None:
+                                    persist_active_document()
+                                    universe.export_canvas_universe(
+                                        destination, active_canvas_id, active_branch_id
+                                    )
+                            elif action == "export_canvas" and active_canvas_id is not None:
+                                destination = _choose_file(
+                                    "Save canvas as a standalone .wb file",
+                                    True,
+                                    (("WhiteBoard canvas", "*.wb"),),
+                                    ".wb",
+                                )
+                                if destination is not None:
+                                    persist_active_document()
+                                    universe.export_canvas_file(
+                                        destination, active_canvas_id, active_branch_id
+                                    )
+                            elif action == "open_universe":
+                                selected_universe = _choose_file(
+                                    "Open universe",
+                                    False,
+                                    (("WhiteBoard universe", "*.db"),),
+                                    ".db",
+                                )
+                                if selected_universe is not None:
+                                    switch_universe(selected_universe)
+                            elif action == "save":
+                                persist_active_document()
+                            continue
                     if event.button.button == sdl2.SDL_BUTTON_RIGHT:
                         if cursor_editor_open:
                             if cursor_current_stroke:
@@ -900,7 +1461,11 @@ def main() -> int:
                                 record_ui_state_change("navigator_recentered", before_view)
                             elif presenter.navigator_contains(x, y):
                                 continue
-                            elif y >= presenter.canvas_rect.y and presenter.inside_board(x, y, board):
+                            elif (
+                                active_canvas_id is not None
+                                and y >= presenter.canvas_rect.y
+                                and presenter.inside_board(x, y, board)
+                            ):
                                 current_stroke = Stroke(Brush(brush_color, brush_size, brush_shape))
                                 draw_event_group_id = document.begin_event_group("draw_gesture")
                                 add_drawing_point(presenter.screen_to_board(x, y))
@@ -996,7 +1561,7 @@ def main() -> int:
                 f"{cursor_state_title(selected_cursor_state)} cursor "
                 f"({CURSOR_ART_SIZE}x{CURSOR_ART_SIZE}, origin at center)"
                 if cursor_editor_open
-                else document_path.name
+                else universe_path.name
             )
             display_eraser_radius = (
                 max(1.0, cursor_brush_size / 2)
@@ -1023,9 +1588,25 @@ def main() -> int:
                 else None,
                 cursor_editor=cursor_editor_open,
                 cursor_description=cursor_state_description(selected_cursor_state),
+                universe_name=universe_path.name,
+                canvas_name=(
+                    universe.canvas_name(active_canvas_id)
+                    if active_canvas_id is not None
+                    else ""
+                ),
+                branch_name=(
+                    universe.branch_name(active_branch_id)
+                    if active_branch_id is not None
+                    else ""
+                ),
+                canvas_list_open=canvas_picker_open,
+                canvas_entries=[
+                    entry[2] for entry in universe_canvas_entries()
+                ],
+                canvas_list_offset=canvas_list_offset,
             )
 
-    except (RuntimeError, OSError, sqlite3.Error) as error:
+    except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
         print(f"WhiteBoard failed: {error}", file=sys.stderr)
         return 1
     finally:
@@ -1045,9 +1626,19 @@ def main() -> int:
                 else saved_application_state
             )
             document.save(board, application_state)
+            if active_canvas_id is not None and active_branch_id is not None:
+                universe.save_document(
+                    active_canvas_id,
+                    active_branch_id,
+                    document_path.read_bytes(),
+                )
         except Exception as error:
-            print(f"Unable to save '{document_path}': {error}", file=sys.stderr)
+            print(f"Unable to save the active canvas: {error}", file=sys.stderr)
         document.close()
+        if universe:
+            universe.close()
+        if temporary_documents:
+            temporary_documents.cleanup()
         if cursor_handles:
             sdl2.SDL_SetCursor(sdl2.SDL_GetDefaultCursor())
             for handle in cursor_handles.values():
