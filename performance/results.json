@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-12-03T22:49:39.577594+01:00",
+  "environment": {
+    "python": "3.12.11",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "opengl_renderer": "NVIDIA GeForce RTX 3060 Laptop GPU/PCIe/SSE2",
+    "opengl_version": "3.3.0 NVIDIA 610.62"
+  },
+  "workload": {
+    "board": [
+      4096,
+      4096
+    ],
+    "workflow": [
+      "load configuration and create document",
+      "synthesize pointer samples into brush strokes",
+      "select, erase, and split strokes with the configured disk tool",
+      "save and reopen the SQLite document",
+      "tessellate geometry and upload a GPU buffer",
+      "pan/zoom and render cached frames"
+    ],
+    "strokes": 20,
+    "points_per_stroke": 256,
+    "total_points": 5120,
+    "vertices": 31320,
+    "cached_frames": 120,
+    "fps_target": 60,
+    "stroke_deleter": {
+      "trials": 50,
+      "strokes_per_trial": 20,
+      "points_per_stroke": 256,
+      "eraser_radius_board_pixels": 16.0,
+      "sweep_distance_board_pixels": 64.0,
+      "disks_per_sweep": 8
+    }
+  },
+  "measurements": {
+    "configuration_load": {
+      "wall_ms": 0.5726
+    },
+    "stroke_deleter_erase_at": {
+      "p50_ms": 1.8713,
+      "p95_ms": 2.1929,
+      "p99_ms": 2.7144,
+      "maximum_ms": 2.7144
+    },
+    "stroke_deleter_erase_sweep": {
+      "p50_ms": 6.8343,
+      "p95_ms": 8.0554,
+      "p99_ms": 8.4676,
+      "maximum_ms": 8.4676
+    },
+    "document_create_load": {
+      "wall_ms": 7.7661
+    },
+    "simulate_drawing": {
+      "wall_ms": 6.258
+    },
+    "sqlite_save": {
+      "wall_ms": 17.1952
+    },
+    "document_reopen_load": {
+      "wall_ms": 12.2501
+    },
+    "opengl_context_creation": {
+      "wall_ms": 446.4268
+    },
+    "opengl_renderer_initialization": {
+      "wall_ms": 82.7645
+    },
+    "stroke_geometry_build": {
+      "wall_ms": 81.4267
+    },
+    "first_frame": {
+      "wall_ms": 103.9163
+    },
+    "first_frame_geometry_build_ms": 94.687,
+    "first_frame_gpu_upload_ms": 1.897,
+    "view_navigation": {
+      "wall_ms": 0.3216
+    },
+    "gpu_timer_warmup": {
+      "wall_ms": 294.5377
+    },
+    "cached_frame_wall": {
+      "p50_ms": 6.9266,
+      "p95_ms": 7.3824,
+      "p99_ms": 7.6981,
+      "maximum_ms": 7.7107
+    },
+    "cached_frame_gpu": {
+      "p50_ms": 0.039936,
+      "p95_ms": 0.04096,
+      "p99_ms": 0.04096,
+      "maximum_ms": 0.04096
+    },
+    "slowest_cached_frame": {
+      "index": 98,
+      "wall_ms": 7.7107,
+      "gpu_ms": 0.04096
+    }
+  },
+  "criteria": {
+    "configuration_load": {
+      "measured_ms": 0.5726,
+      "maximum_ms": 100.0,
+      "passed": true
+    },
+    "document_create": {
+      "measured_ms": 7.7661,
+      "maximum_ms": 250.0,
+      "passed": true
+    },
+    "opengl_context_creation": {
+      "measured_ms": 446.4268,
+      "maximum_ms": 1000.0,
+      "passed": true
+    },
+    "frame_p95": {
+      "measured_ms": 7.3824,
+      "maximum_ms": 16.7,
+      "passed": true
+    },
+    "gpu_frame_p95": {
+      "measured_ms": 0.04096,
+      "maximum_ms": 12.0,
+      "passed": true
+    },
+    "geometry_build": {
+      "measured_ms": 81.4267,
+      "maximum_ms": 250.0,
+      "passed": true
+    },
+    "renderer_initialization": {
+      "measured_ms": 82.7645,
+      "maximum_ms": 500.0,
+      "passed": true
+    },
+    "input_assembly": {
+      "measured_ms": 6.258,
+      "maximum_ms": 100.0,
+      "passed": true
+    },
+    "erase_at_p95": {
+      "measured_ms": 2.1929,
+      "maximum_ms": 10.0,
+      "passed": true
+    },
+    "erase_sweep_p95": {
+      "measured_ms": 8.0554,
+      "maximum_ms": 25.0,
+      "passed": true
+    },
+    "gpu_upload": {
+      "measured_ms": 1.897,
+      "maximum_ms": 100.0,
+      "passed": true
+    },
+    "view_navigation": {
+      "measured_ms": 0.3216,
+      "maximum_ms": 5.0,
+      "passed": true
+    },
+    "document_save": {
+      "measured_ms": 17.1952,
+      "maximum_ms": 500.0,
+      "passed": true
+    },
+    "document_load": {
+      "measured_ms": 12.2501,
+      "maximum_ms": 500.0,
+      "passed": true
+    }
+  },
+  "overall": "PASS"
+}
