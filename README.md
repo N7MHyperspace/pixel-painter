@@ -29,6 +29,7 @@ existing documents retain their stored dimensions and content.
 - Click the lower-right navigator: move the view to that board region
 - `Z`: delete the most recently added stroke
 - `R`: rewind the latest reversible application event
+- `C`: open/close Cursor Studio
 - `1`, `2`, `3`: select the first three configured pen presets
 - `-` / `+`: decrease or increase brush size
 - `B`: toggle round/square brush
@@ -54,7 +55,8 @@ per save. The navigator is an overview of the entire
 bounded board and indicates the current viewport; zoom and pan affect only the
 view, never stored drawing coordinates. OpenGL 3.3 shaders and vertex buffers batch
 saved stroke geometry for GPU rendering; board geometry is re-uploaded only after
-a committed stroke changes the board.
+a committed stroke changes the board. Cursor Studio edits isolated cursor art and
+stores it in the document's application state, never on the drawing board.
 
 Window startup mode, dimensions, board bounds, brush presets and limits, zoom
 limits, navigator size, toolbar height, and UI palette are loaded from
@@ -62,6 +64,32 @@ limits, navigator size, toolbar height, and UI palette are loaded from
 `stroke_deleter.radius`. An erase that cuts through a stroke creates separate
 strokes on either side and releases the current target. Invalid or incomplete
 settings are reported at startup rather than silently replaced.
+
+## Custom cursors
+
+Press `C` to open Cursor Studio. The studio edits a separate transparent
+32x32-pixel cursor image, so its marks never touch the main board. The hotspot is
+the exact center pixel `(16, 16)`, treated as coordinate `(0, 0)`; artwork is
+positioned around that fixed point, and the hotspot stays under the mouse pointer.
+The image is enlarged for drawing. Left-drag draws with the current brush, right-
+drag erases, `Z` removes the last mark, and `C` or `Esc` returns to the board.
+Press `1` through `7` in the studio to select which cursor state to edit. `Ctrl+S`
+saves the cursor artwork in the `.wb` document, and `R` rewinds its latest edit.
+The cursor drawing brush starts at one pixel; `-` and `+` change its size.
+`8`, `9`, and `0` select the first three configured pen colors while in the studio.
+Custom images are used while the pointer is inside WhiteBoard; the OS cursor is
+restored when the app exits. A system cursor remains as fallback until artwork is
+drawn for a state.
+
+The seven included cursor states are:
+
+1. **Pen ready** — pointer is over the drawable board with no button held.
+2. **Drawing** — left mouse button is drawing a stroke.
+3. **Erasing** — right mouse button is erasing a stroke.
+4. **Panning** — middle mouse button is moving the board view.
+5. **Navigator** — pointer is over the board overview.
+6. **Interface** — pointer is over the toolbar or another interface control.
+7. **Outside board** — pointer is not over the drawable board.
 
 ## Rewind history
 
@@ -79,8 +107,8 @@ accepts an explicit `decomposition_level`: level 3 rewinds one change, level 2
 reverts the latest complete interaction group, and levels 1 and 0 restore the
 corresponding session or application snapshot. Rewinding removes that event and
 its later descendants, so the saved document reflects the earlier state. Board
-edits, in-progress strokes, brush settings, pan/zoom, and window dimensions/mode
-are included. Rendering, hover, idle polling, and focus changes that do not alter
+edits, in-progress strokes, brush settings, custom cursor artwork, pan/zoom, and
+window dimensions/mode are included. Rendering, hover, idle polling, and focus changes that do not alter
 persisted state are not journaled. Physical input state (pointer position, held
 buttons, and an active pan/eraser gesture) resets on restart; the durable view and
 any board edits made by those gestures remain saved.

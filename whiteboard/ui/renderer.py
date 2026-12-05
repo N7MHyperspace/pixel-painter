@@ -76,6 +76,7 @@ class SDLRenderer:
         self.offset_x = 0.0
         self.offset_y = 0.0
         self._board_revision = -1
+        self._board_model: Board | None = None
         self._board_vertex_count = 0
         self.last_geometry_build_ms = 0.0
         self.last_board_upload_ms = 0.0
@@ -181,6 +182,8 @@ class SDLRenderer:
         current_stroke: Stroke | None = None,
         eraser_position: Point | None = None,
         eraser_radius: float | None = None,
+        cursor_editor: bool = False,
+        cursor_description: str = "",
     ) -> None:
         width, height, drawable_width, drawable_height = self._get_dimensions()
         if width <= 0 or height <= 0 or drawable_width <= 0 or drawable_height <= 0:
@@ -218,7 +221,7 @@ class SDLRenderer:
         )
         self._draw_ui_vertices(ui_vertices)
 
-        if board.revision != self._board_revision:
+        if board is not self._board_model or board.revision != self._board_revision:
             started = perf_counter_ns()
             board_vertices = self._stroke_vertices(board.strokes)
             self.last_geometry_build_ms = (perf_counter_ns() - started) / 1_000_000
@@ -227,6 +230,7 @@ class SDLRenderer:
             self.last_board_upload_ms = (perf_counter_ns() - started) / 1_000_000
             self._board_vertex_count = len(board_vertices) // _FLOATS_PER_VERTEX
             self._board_revision = board.revision
+            self._board_model = board
 
         self._set_scissor(self.canvas_rect)
         board_background = []
@@ -264,17 +268,44 @@ class SDLRenderer:
                 self.canvas_rect.y + self.offset_y,
                 self.scale,
             )
+        if cursor_editor:
+            origin_x, origin_y = board.width / 2, board.height / 2
+            marker = []
+            marker_color = (*self.config.ui["accent"][:3], 220)
+            self._add_rect(
+                marker, origin_x - 2.5, origin_y - 0.0625,
+                origin_x + 2.5, origin_y + 0.0625, marker_color,
+            )
+            self._add_rect(
+                marker, origin_x - 0.0625, origin_y - 2.5,
+                origin_x + 0.0625, origin_y + 2.5, marker_color,
+            )
+            self._draw_dynamic(
+                marker,
+                self.canvas_rect.x + self.offset_x,
+                self.canvas_rect.y + self.offset_y,
+                self.scale,
+            )
         GL.glDisable(GL.GL_SCISSOR_TEST)
 
-        self._draw_navigator(board, width, height)
-        self._draw_text(f"WhiteBoard  |  {filename}", 14, 8)
-        self._draw_text(
-            f"Brush {brush_shape}  {brush_size}px     "
-            "1/2/3: pen  |  -/+: size  |  wheel: zoom  |  middle drag: pan  |  "
-            "right-drag: erase  |  Ctrl+S: save",
-            14,
-            29,
-        )
+        if not cursor_editor:
+            self._draw_navigator(board, width, height)
+            self._draw_text(f"WhiteBoard  |  {filename}", 14, 8)
+            self._draw_text(
+                f"Brush {brush_shape}  {brush_size}px     "
+                "1/2/3: pen  |  -/+: size  |  wheel: zoom  |  middle drag: pan  |  "
+                "right-drag: erase  |  Ctrl+S: save  |  C: cursor studio",
+                14,
+                29,
+            )
+        else:
+            self._draw_text(f"Cursor Studio  |  {filename}", 14, 8)
+            self._draw_text(
+                f"{cursor_description}   1-7: state  |  8/9/0: color  |  "
+                "left: draw  |  right: erase  |  -/+: size  |  Z: undo  |  C: return",
+                14,
+                29,
+            )
         if self._gpu_timing:
             GL.glEndQuery(GL.GL_TIME_ELAPSED)
         sdl2.SDL_GL_SwapWindow(self.window)

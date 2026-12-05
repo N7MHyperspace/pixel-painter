@@ -70,6 +70,32 @@ class BoardTests(unittest.TestCase):
             self.assertFalse(document.rewind(board, {}))
             document.close()
 
+    def test_cursor_artwork_is_persisted_with_application_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cursor-artwork.wb"
+            board = Board(20, 10, (255, 255, 255, 255))
+            state: dict[str, Any] = {
+                "cursor_artwork": {
+                    "pen": [
+                        {
+                            "color": [20, 40, 60, 255],
+                            "size": 1,
+                            "shape": "round",
+                            "points": [[16.0, 16.0]],
+                        }
+                    ]
+                }
+            }
+            document = Document(path)
+            document.load_or_create(board)
+            document.save(board, state)
+            document.close()
+
+            reopened = Document(path)
+
+            self.assertEqual(reopened.load_application_state(), state)
+            reopened.close()
+
     def test_legacy_document_gains_event_tables_without_losing_strokes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "legacy.wb"

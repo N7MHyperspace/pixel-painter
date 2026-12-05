@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import sqlite3
 import sys
 from ctypes import byref, c_int
+from copy import deepcopy
 from pathlib import Path
 
 import sdl2
 
 from whiteboard.config import AppConfig
 from whiteboard.domain.board import Board, Brush, Point, Stroke
+from whiteboard.domain.cursors import (
+    CURSOR_ART_SIZE,
+    CURSOR_HOTSPOT,
+    CURSOR_STATES,
+    rasterize_cursor,
+)
 from whiteboard.persistence.document import Document
 from whiteboard.ui.renderer import SDLRenderer
 
@@ -53,6 +61,86 @@ def _stroke_from_state(state: dict | None) -> Stroke | None:
         Brush(tuple(state["color"]), int(state["size"]), str(state["shape"])),
         [(float(point[0]), float(point[1])) for point in state["points"]],
     )
+
+
+def _cursor_board(
+    artwork: dict[str, list[dict]], cursor_state: str
+) -> Board:
+    board = Board(CURSOR_ART_SIZE, CURSOR_ART_SIZE, (0, 0, 0, 0))
+    for data in artwork.get(cursor_state, []):
+        stroke = _stroke_from_state(data)
+        if stroke is not None:
+            board.strokes.append(stroke)
+    return board
+
+
+def _create_cursor_handle(
+    artwork: list[dict], fallback_shape: int
+):
+    if not artwork:
+        cursor = sdl2.SDL_CreateSystemCursor(fallback_shape)
+    else:
+        surface = sdl2.SDL_CreateRGBSurfaceWithFormat(
+            0,
+            CURSOR_ART_SIZE,
+            CURSOR_ART_SIZE,
+            32,
+            sdl2.SDL_PIXELFORMAT_RGBA32,
+        )
+        if not surface:
+            raise RuntimeError(sdl2.SDL_GetError().decode("utf-8", errors="replace"))
+        try:
+            image = rasterize_cursor(
+                [
+                    stroke
+                    for data in artwork
+                    if (stroke := _stroke_from_state(data)) is not None
+                ]
+            )
+            pixels_address = ctypes.cast(
+                surface.contents.pixels, ctypes.c_void_p
+            ).value
+            if pixels_address is None:
+                raise RuntimeError("SDL created a cursor surface without pixel storage.")
+            row_bytes = CURSOR_ART_SIZE * 4
+            for row in range(CURSOR_ART_SIZE):
+                start = row * row_bytes
+                ctypes.memmove(
+                    pixels_address + row * surface.contents.pitch,
+                    image[start : start + row_bytes],
+                    row_bytes,
+                )
+            cursor = sdl2.SDL_CreateColorCursor(
+                surface, CURSOR_HOTSPOT[0], CURSOR_HOTSPOT[1]
+            )
+        finally:
+            sdl2.SDL_FreeSurface(surface)
+    if not cursor:
+        raise RuntimeError(sdl2.SDL_GetError().decode("utf-8", errors="replace"))
+    return cursor
+
+
+def _create_cursor_handles(artwork: dict[str, list[dict]]) -> dict[str, object]:
+    fallback_shapes = {
+        "pen": sdl2.SDL_SYSTEM_CURSOR_CROSSHAIR,
+        "drawing": sdl2.SDL_SYSTEM_CURSOR_CROSSHAIR,
+        "erasing": sdl2.SDL_SYSTEM_CURSOR_NO,
+        "panning": sdl2.SDL_SYSTEM_CURSOR_SIZEALL,
+        "navigator": sdl2.SDL_SYSTEM_CURSOR_HAND,
+        "ui": sdl2.SDL_SYSTEM_CURSOR_ARROW,
+        "outside_board": sdl2.SDL_SYSTEM_CURSOR_NO,
+    }
+    handles = {}
+    try:
+        for state, _, _ in CURSOR_STATES:
+            handles[state] = _create_cursor_handle(
+                artwork.get(state, []), fallback_shapes[state]
+            )
+    except Exception:
+        for handle in handles.values():
+            sdl2.SDL_FreeCursor(handle)
+        raise
+    return handles
 
 
 def _window_state(window) -> dict[str, int | bool]:
@@ -118,6 +206,12 @@ def main() -> int:
     gl_context = None
     presenter = None
     current_stroke = None
+    cursor_handles = {}
+    cursor_editor_board = None
+    cursor_artwork = {}
+    cursor_current_stroke = None
+    cursor_event_group_id = None
+    cursor_event_before = None
     application_state_provider = None
     try:
         if sdl2.SDL_Init(sdl2.SDL_INIT_VIDEO) != 0:
@@ -174,7 +268,34 @@ def main() -> int:
         elif config.window["start_maximized"]:
             sdl2.SDL_MaximizeWindow(window)
         presenter = SDLRenderer(window, config)
+        cursor_artwork = saved_application_state.get("cursor_artwork", {})
+        if not isinstance(cursor_artwork, dict):
+            raise ValueError("Saved cursor artwork must be a JSON object.")
+        cursor_artwork = {
+            state: entries if isinstance(entries, list) else []
+            for state, _, _ in CURSOR_STATES
+            for entries in [cursor_artwork.get(state, [])]
+        }
+        cursor_editor_open = bool(saved_application_state.get("cursor_editor_open", False))
+        selected_cursor_state = str(
+            saved_application_state.get("selected_cursor_state", "pen")
+        )
+        if selected_cursor_state not in {state for state, _, _ in CURSOR_STATES}:
+            selected_cursor_state = "pen"
+        cursor_editor_board = _cursor_board(cursor_artwork, selected_cursor_state)
+        cursor_current_stroke = _stroke_from_state(
+            saved_application_state.get("cursor_current_stroke")
+        )
+        cursor_eraser_active = False
+        cursor_eraser_position: Point | None = None
+        cursor_eraser_previous: Point | None = None
+        cursor_eraser_working_stroke: Stroke | None = None
+        cursor_editor_view = saved_application_state.get(
+            "cursor_editor_view",
+            {"scale": 8.0, "offset_x": 0.0, "offset_y": 0.0},
+        )
         brush_size = int(saved_application_state.get("brush_size", config.brush["size"]))
+        cursor_brush_size = int(saved_application_state.get("cursor_brush_size", 1))
         brush_color = tuple(saved_application_state.get("brush_color", config.brush["color"]))
         brush_shape = str(saved_application_state.get("brush_shape", config.brush["shape"]))
         current_stroke = _stroke_from_state(
@@ -182,36 +303,106 @@ def main() -> int:
         )
         if "view" in saved_application_state:
             presenter.restore_view_state(saved_application_state["view"])
+        main_view_state = {
+            "scale": presenter.scale,
+            "offset_x": presenter.offset_x,
+            "offset_y": presenter.offset_y,
+        }
+        if cursor_editor_open:
+            presenter.restore_view_state(cursor_editor_view)
+        cursor_handles = _create_cursor_handles(cursor_artwork)
+        cursor_handles["__editor__"] = sdl2.SDL_CreateSystemCursor(
+            sdl2.SDL_SYSTEM_CURSOR_CROSSHAIR
+        )
+        if not cursor_handles["__editor__"]:
+            raise RuntimeError(sdl2.SDL_GetError().decode("utf-8", errors="replace"))
+        sdl2.SDL_ShowCursor(sdl2.SDL_ENABLE)
+        sdl2.SDL_SetCursor(cursor_handles["pen"])
+        current_cursor_state = "pen"
 
         def capture_application_state() -> dict:
+            view_state = {
+                "scale": presenter.scale,
+                "offset_x": presenter.offset_x,
+                "offset_y": presenter.offset_y,
+            }
             return {
                 "brush_size": brush_size,
+                "cursor_brush_size": cursor_brush_size,
                 "brush_color": list(brush_color),
                 "brush_shape": brush_shape,
-                "view": {
-                    "scale": presenter.scale,
-                    "offset_x": presenter.offset_x,
-                    "offset_y": presenter.offset_y,
-                },
+                "view": view_state,
+                "main_view": main_view_state if cursor_editor_open else view_state,
+                "cursor_editor_view": view_state if cursor_editor_open else cursor_editor_view,
+                "cursor_editor_open": cursor_editor_open,
+                "selected_cursor_state": selected_cursor_state,
+                "cursor_artwork": deepcopy(cursor_artwork),
+                "cursor_current_stroke": _stroke_to_state(cursor_current_stroke),
                 "window": _window_state(window),
                 "current_stroke": _stroke_to_state(current_stroke),
             }
 
         def restore_application_state(state: dict) -> None:
-            nonlocal brush_size, brush_color, brush_shape, current_stroke
+            nonlocal brush_size, cursor_brush_size, brush_color, brush_shape, current_stroke
+            nonlocal cursor_editor_open, cursor_artwork, cursor_current_stroke
+            nonlocal selected_cursor_state, cursor_editor_board, cursor_editor_view
+            nonlocal main_view_state
             brush_size = int(state["brush_size"])
+            cursor_brush_size = int(state.get("cursor_brush_size", cursor_brush_size))
             brush_color = tuple(state["brush_color"])
             brush_shape = str(state["brush_shape"])
             current_stroke = _stroke_from_state(state.get("current_stroke"))
-            presenter.restore_view_state(state["view"])
+            cursor_editor_open = bool(state.get("cursor_editor_open", False))
+            cursor_artwork = deepcopy(state.get("cursor_artwork", cursor_artwork))
+            selected_cursor_state = str(state.get("selected_cursor_state", "pen"))
+            if selected_cursor_state not in {item[0] for item in CURSOR_STATES}:
+                selected_cursor_state = "pen"
+            cursor_current_stroke = _stroke_from_state(
+                state.get("cursor_current_stroke")
+            )
+            cursor_editor_board = _cursor_board(cursor_artwork, selected_cursor_state)
+            cursor_editor_view = deepcopy(
+                state.get("cursor_editor_view", cursor_editor_view)
+            )
+            main_view_state = deepcopy(state.get("main_view", state["view"]))
+            presenter.restore_view_state(
+                cursor_editor_view if cursor_editor_open else state["view"]
+            )
             _restore_window_state(window, state["window"])
+            _refresh_cursor_handles()
+
+        def _refresh_cursor_handles() -> None:
+            nonlocal cursor_handles
+            new_handles = _create_cursor_handles(cursor_artwork)
+            new_handles["__editor__"] = sdl2.SDL_CreateSystemCursor(
+                sdl2.SDL_SYSTEM_CURSOR_CROSSHAIR
+            )
+            if not new_handles["__editor__"]:
+                for handle in new_handles.values():
+                    sdl2.SDL_FreeCursor(handle)
+                raise RuntimeError(sdl2.SDL_GetError().decode("utf-8", errors="replace"))
+            active_handle = (
+                new_handles["__editor__"]
+                if cursor_editor_open
+                else new_handles.get(current_cursor_state, new_handles["pen"])
+            )
+            sdl2.SDL_SetCursor(active_handle)
+            for handle in cursor_handles.values():
+                sdl2.SDL_FreeCursor(handle)
+            cursor_handles = new_handles
 
         presenter.render(
-            board,
-            document_path.name,
-            brush_size,
+            cursor_editor_board if cursor_editor_open else board,
+            f"{selected_cursor_state} cursor" if cursor_editor_open else document_path.name,
+            cursor_brush_size if cursor_editor_open else brush_size,
             brush_shape,
-            current_stroke,
+            cursor_current_stroke if cursor_editor_open else current_stroke,
+            cursor_editor=cursor_editor_open,
+            cursor_description=next(
+                description
+                for state, _, description in CURSOR_STATES
+                if state == selected_cursor_state
+            ),
         )
         document.begin_application_session(board, capture_application_state())
         panning = False
@@ -298,6 +489,135 @@ def main() -> int:
                 eraser_event_group_id = begin_board_event_group("eraser_gesture")
             return board.erase_sweep(start, end, eraser_radius, working_stroke)
 
+        def cursor_state_description(state_name: str) -> str:
+            return next(
+                description
+                for state, _, description in CURSOR_STATES
+                if state == state_name
+            )
+
+        def cursor_state_title(state_name: str) -> str:
+            return next(
+                title for state, title, _ in CURSOR_STATES if state == state_name
+            )
+
+        def begin_cursor_art_event(kind: str) -> None:
+            nonlocal cursor_event_group_id, cursor_event_before
+            cursor_event_group_id = document.begin_event_group(kind)
+            cursor_event_before = deepcopy(cursor_artwork)
+
+        def finish_cursor_art_event() -> None:
+            nonlocal cursor_event_group_id, cursor_event_before
+            cursor_artwork[selected_cursor_state] = [
+                _stroke_to_state(stroke)
+                for stroke in cursor_editor_board.strokes
+            ]
+            if cursor_event_before != cursor_artwork:
+                document.record_application_state_change(
+                    cursor_event_group_id,
+                    {"cursor_artwork": cursor_event_before},
+                )
+                _refresh_cursor_handles()
+            cursor_event_group_id = None
+            cursor_event_before = None
+
+        def commit_cursor_stroke() -> None:
+            nonlocal cursor_current_stroke
+            if cursor_current_stroke is None:
+                return
+            if cursor_event_group_id is None:
+                begin_cursor_art_event("cursor_art_drawn")
+            if cursor_current_stroke.points:
+                cursor_editor_board.add_stroke(cursor_current_stroke)
+            cursor_current_stroke = None
+            finish_cursor_art_event()
+
+        def add_cursor_point(point: Point) -> None:
+            if cursor_current_stroke is not None:
+                cursor_editor_board.add_point(cursor_current_stroke, point)
+
+        def toggle_cursor_editor() -> None:
+            nonlocal cursor_editor_open, cursor_editor_board, cursor_editor_view
+            nonlocal main_view_state, cursor_current_stroke
+            nonlocal panning, pan_event_group_id, eraser_active
+            nonlocal eraser_position, last_eraser_position, eraser_working_stroke
+            nonlocal cursor_eraser_active, cursor_eraser_position
+            nonlocal cursor_eraser_previous, cursor_eraser_working_stroke
+            before_state = {
+                "cursor_editor_open": cursor_editor_open,
+                "view": capture_application_state()["view"],
+                "main_view": capture_application_state()["main_view"],
+                "cursor_editor_view": capture_application_state()["cursor_editor_view"],
+            }
+            if cursor_editor_open:
+                commit_cursor_stroke()
+                if cursor_eraser_active:
+                    finish_cursor_art_event()
+                cursor_eraser_active = False
+                cursor_eraser_position = None
+                cursor_eraser_previous = None
+                cursor_eraser_working_stroke = None
+                cursor_editor_view = {
+                    "scale": presenter.scale,
+                    "offset_x": presenter.offset_x,
+                    "offset_y": presenter.offset_y,
+                }
+                cursor_editor_open = False
+                presenter.restore_view_state(main_view_state)
+            else:
+                commit_current_stroke()
+                end_board_event_group()
+                panning = False
+                pan_event_group_id = None
+                eraser_active = False
+                eraser_position = None
+                last_eraser_position = None
+                eraser_working_stroke = None
+                main_view_state = {
+                    "scale": presenter.scale,
+                    "offset_x": presenter.offset_x,
+                    "offset_y": presenter.offset_y,
+                }
+                cursor_editor_open = True
+                cursor_editor_board = _cursor_board(
+                    cursor_artwork, selected_cursor_state
+                )
+                presenter.scale = 8.0
+                presenter.center_on(
+                    cursor_editor_board, CURSOR_HOTSPOT[0], CURSOR_HOTSPOT[1]
+                )
+                cursor_editor_view = {
+                    "scale": presenter.scale,
+                    "offset_x": presenter.offset_x,
+                    "offset_y": presenter.offset_y,
+                }
+            record_ui_state_change("cursor_studio_toggled", before_state)
+            _refresh_cursor_handles()
+
+        def update_active_cursor() -> None:
+            nonlocal current_cursor_state
+            mouse_x, mouse_y = c_int(), c_int()
+            sdl2.SDL_GetMouseState(byref(mouse_x), byref(mouse_y))
+            if cursor_editor_open:
+                next_state = "__editor__"
+            elif panning:
+                next_state = "panning"
+            elif eraser_active:
+                next_state = "erasing"
+            elif presenter.navigator_contains(mouse_x.value, mouse_y.value):
+                next_state = "navigator"
+            elif mouse_y.value < presenter.canvas_rect.y:
+                next_state = "ui"
+            elif current_stroke is not None:
+                next_state = "drawing"
+            elif presenter.inside_board(mouse_x.value, mouse_y.value, board):
+                next_state = "pen"
+            else:
+                next_state = "outside_board"
+            if next_state != current_cursor_state:
+                sdl2.SDL_SetCursor(cursor_handles[next_state])
+                current_cursor_state = next_state
+
         application_state_provider = capture_application_state
         running = True
         event = sdl2.SDL_Event()
@@ -308,11 +628,17 @@ def main() -> int:
                     running = False
                 elif event.type == sdl2.SDL_WINDOWEVENT:
                     if event.window.event == sdl2.SDL_WINDOWEVENT_FOCUS_LOST:
+                        if cursor_eraser_active:
+                            finish_cursor_art_event()
                         panning = False
                         eraser_active = False
+                        cursor_eraser_active = False
                         eraser_position = None
                         last_eraser_position = None
                         eraser_working_stroke = None
+                        cursor_eraser_position = None
+                        cursor_eraser_previous = None
+                        cursor_eraser_working_stroke = None
                         pan_event_group_id = None
                         end_board_event_group()
                     elif event.window.event in (
@@ -335,14 +661,39 @@ def main() -> int:
                     key = event.key.keysym.sym
                     modifiers = event.key.keysym.mod
                     if key == sdl2.SDLK_ESCAPE:
-                        running = False
+                        if cursor_editor_open:
+                            toggle_cursor_editor()
+                        else:
+                            running = False
                     elif key == sdl2.SDLK_s and modifiers & sdl2.KMOD_CTRL:
                         document.save(board, capture_application_state())
                     elif key == sdl2.SDLK_z and not event.key.repeat:
-                        begin_board_event_group("stroke_deleted")
-                        board.remove_last_stroke()
-                        end_board_event_group()
+                        if cursor_editor_open:
+                            if cursor_eraser_active:
+                                finish_cursor_art_event()
+                                cursor_eraser_active = False
+                                cursor_eraser_position = None
+                                cursor_eraser_previous = None
+                                cursor_eraser_working_stroke = None
+                            if cursor_current_stroke:
+                                commit_cursor_stroke()
+                            if cursor_editor_board.strokes:
+                                begin_cursor_art_event("cursor_mark_removed")
+                                cursor_editor_board.remove_last_stroke()
+                                finish_cursor_art_event()
+                        else:
+                            begin_board_event_group("stroke_deleted")
+                            board.remove_last_stroke()
+                            end_board_event_group()
                     elif key == sdl2.SDLK_r and not event.key.repeat:
+                        if cursor_eraser_active:
+                            finish_cursor_art_event()
+                            cursor_eraser_active = False
+                            cursor_eraser_position = None
+                            cursor_eraser_previous = None
+                            cursor_eraser_working_stroke = None
+                        if cursor_editor_open and cursor_current_stroke:
+                            commit_cursor_stroke()
                         end_board_event_group()
                         panning = False
                         pan_event_group_id = None
@@ -353,18 +704,89 @@ def main() -> int:
                             eraser_working_stroke = None
                             last_eraser_position = eraser_position
                             latest_window_state = _window_state(window)
+                    elif key == sdl2.SDLK_c and not event.key.repeat:
+                        toggle_cursor_editor()
+                    elif cursor_editor_open and key in (
+                        sdl2.SDLK_1,
+                        sdl2.SDLK_2,
+                        sdl2.SDLK_3,
+                        sdl2.SDLK_4,
+                        sdl2.SDLK_5,
+                        sdl2.SDLK_6,
+                        sdl2.SDLK_7,
+                    ):
+                        if cursor_eraser_active:
+                            finish_cursor_art_event()
+                            cursor_eraser_active = False
+                            cursor_eraser_position = None
+                            cursor_eraser_previous = None
+                            cursor_eraser_working_stroke = None
+                        if cursor_current_stroke:
+                            commit_cursor_stroke()
+                        index = key - sdl2.SDLK_1
+                        previous_state = selected_cursor_state
+                        selected_cursor_state = CURSOR_STATES[index][0]
+                        cursor_editor_board = _cursor_board(
+                            cursor_artwork, selected_cursor_state
+                        )
+                        record_ui_state_change(
+                            "cursor_state_selected",
+                            {"selected_cursor_state": previous_state},
+                        )
+                    elif cursor_editor_open and key in (
+                        sdl2.SDLK_8,
+                        sdl2.SDLK_9,
+                        sdl2.SDLK_0,
+                    ):
+                        preset_index = {
+                            sdl2.SDLK_8: 0,
+                            sdl2.SDLK_9: 1,
+                            sdl2.SDLK_0: 2,
+                        }[key]
+                        if preset_index < len(config.brush["pen_presets"]):
+                            before_color = list(brush_color)
+                            brush_color = tuple(
+                                config.brush["pen_presets"][preset_index]
+                            )
+                            record_ui_state_change(
+                                "brush_color_changed",
+                                {"brush_color": before_color},
+                            )
                     elif key in (sdl2.SDLK_EQUALS, sdl2.SDLK_PLUS, sdl2.SDLK_KP_PLUS):
-                        before_size = brush_size
-                        brush_size = min(int(config.brush["maximum_size"]), brush_size + 1)
-                        record_ui_state_change(
-                            "brush_size_changed", {"brush_size": before_size}
-                        )
+                        if cursor_editor_open:
+                            before_size = cursor_brush_size
+                            cursor_brush_size = min(
+                                CURSOR_ART_SIZE,
+                                cursor_brush_size + 1,
+                            )
+                            record_ui_state_change(
+                                "cursor_brush_size_changed",
+                                {"cursor_brush_size": before_size},
+                            )
+                        else:
+                            before_size = brush_size
+                            brush_size = min(
+                                int(config.brush["maximum_size"]), brush_size + 1
+                            )
+                            record_ui_state_change(
+                                "brush_size_changed", {"brush_size": before_size}
+                            )
                     elif key in (sdl2.SDLK_MINUS, sdl2.SDLK_KP_MINUS):
-                        before_size = brush_size
-                        brush_size = max(int(config.brush["minimum_size"]), brush_size - 1)
-                        record_ui_state_change(
-                            "brush_size_changed", {"brush_size": before_size}
-                        )
+                        if cursor_editor_open:
+                            before_size = cursor_brush_size
+                            cursor_brush_size = max(1, cursor_brush_size - 1)
+                            record_ui_state_change(
+                                "cursor_brush_size_changed",
+                                {"cursor_brush_size": before_size},
+                            )
+                        else:
+                            before_size = brush_size
+                            brush_size = max(
+                                int(config.brush["minimum_size"]), brush_size - 1
+                            )
+                            record_ui_state_change(
+                                "brush_size_changed", {"brush_size": before_size}
+                            )
                     elif key == sdl2.SDLK_1:
                         before_color = list(brush_color)
                         brush_color = tuple(config.brush["pen_presets"][0])
@@ -410,57 +832,103 @@ def main() -> int:
                 elif event.type == sdl2.SDL_MOUSEBUTTONDOWN:
                     x, y = event.button.x, event.button.y
                     if event.button.button == sdl2.SDL_BUTTON_RIGHT:
-                        if current_stroke:
-                            commit_current_stroke()
-                        eraser_active = True
-                        eraser_position = None
-                        last_eraser_position = None
-                        eraser_working_stroke = None
-                        eraser_event_group_id = begin_board_event_group("eraser_gesture")
-                        if _eraser_area_contains(presenter, x, y):
-                            eraser_position = presenter.screen_to_board(x, y)
-                            eraser_working_stroke = record_eraser_sweep(
-                                eraser_position,
-                                eraser_position,
-                                None,
-                            )
-                            last_eraser_position = eraser_position
+                        if cursor_editor_open:
+                            if cursor_current_stroke:
+                                commit_cursor_stroke()
+                            begin_cursor_art_event("cursor_art_erase")
+                            cursor_eraser_active = True
+                            cursor_eraser_position = None
+                            cursor_eraser_previous = None
+                            cursor_eraser_working_stroke = None
+                            if cursor_editor_board and presenter.inside_board(
+                                x, y, cursor_editor_board
+                            ):
+                                cursor_eraser_position = presenter.screen_to_board(x, y)
+                                cursor_eraser_working_stroke = (
+                                    cursor_editor_board.erase_sweep(
+                                        cursor_eraser_position,
+                                        cursor_eraser_position,
+                                        max(1.0, cursor_brush_size / 2),
+                                    )
+                                )
+                                cursor_eraser_previous = cursor_eraser_position
+                        else:
+                            if current_stroke:
+                                commit_current_stroke()
+                            eraser_active = True
+                            eraser_position = None
+                            last_eraser_position = None
+                            eraser_working_stroke = None
+                            eraser_event_group_id = begin_board_event_group("eraser_gesture")
+                            if _eraser_area_contains(presenter, x, y):
+                                eraser_position = presenter.screen_to_board(x, y)
+                                eraser_working_stroke = record_eraser_sweep(
+                                    eraser_position,
+                                    eraser_position,
+                                    None,
+                                )
+                                last_eraser_position = eraser_position
                     elif event.button.button == sdl2.SDL_BUTTON_MIDDLE:
                         panning = True
                         last_mouse = (x, y)
                         pan_event_group_id = document.begin_event_group("pan_gesture")
                     elif event.button.button == sdl2.SDL_BUTTON_LEFT:
-                        if eraser_active:
+                        if eraser_active or cursor_eraser_active:
                             continue
-                        navigator_point = presenter.navigator_to_board(x, y, board)
-                        if navigator_point is not None:
-                            before_view = {
-                                "view": {
-                                    "scale": presenter.scale,
-                                    "offset_x": presenter.offset_x,
-                                    "offset_y": presenter.offset_y,
+                        if cursor_editor_open:
+                            if cursor_editor_board and presenter.inside_board(
+                                x, y, cursor_editor_board
+                            ):
+                                if cursor_current_stroke:
+                                    commit_cursor_stroke()
+                                begin_cursor_art_event("cursor_art_drawn")
+                                cursor_current_stroke = Stroke(
+                                    Brush(brush_color, cursor_brush_size, brush_shape)
+                                )
+                                add_cursor_point(presenter.screen_to_board(x, y))
+                        else:
+                            navigator_point = presenter.navigator_to_board(x, y, board)
+                            if navigator_point is not None:
+                                before_view = {
+                                    "view": {
+                                        "scale": presenter.scale,
+                                        "offset_x": presenter.offset_x,
+                                        "offset_y": presenter.offset_y,
+                                    }
                                 }
-                            }
-                            presenter.center_on(board, *navigator_point)
-                            record_ui_state_change("navigator_recentered", before_view)
-                        elif presenter.navigator_contains(x, y):
-                            continue
-                        elif y >= presenter.canvas_rect.y and presenter.inside_board(x, y, board):
-                            current_stroke = Stroke(Brush(brush_color, brush_size, brush_shape))
-                            draw_event_group_id = document.begin_event_group("draw_gesture")
-                            add_drawing_point(presenter.screen_to_board(x, y))
+                                presenter.center_on(board, *navigator_point)
+                                record_ui_state_change("navigator_recentered", before_view)
+                            elif presenter.navigator_contains(x, y):
+                                continue
+                            elif y >= presenter.canvas_rect.y and presenter.inside_board(x, y, board):
+                                current_stroke = Stroke(Brush(brush_color, brush_size, brush_shape))
+                                draw_event_group_id = document.begin_event_group("draw_gesture")
+                                add_drawing_point(presenter.screen_to_board(x, y))
                 elif event.type == sdl2.SDL_MOUSEBUTTONUP:
                     if event.button.button == sdl2.SDL_BUTTON_MIDDLE:
                         panning = False
                         pan_event_group_id = None
                     elif event.button.button == sdl2.SDL_BUTTON_RIGHT:
-                        eraser_active = False
-                        eraser_position = None
-                        last_eraser_position = None
-                        eraser_working_stroke = None
-                        end_board_event_group()
+                        if cursor_editor_open and cursor_eraser_active:
+                            cursor_eraser_active = False
+                            finish_cursor_art_event()
+                            cursor_eraser_position = None
+                            cursor_eraser_previous = None
+                            cursor_eraser_working_stroke = None
+                        else:
+                            eraser_active = False
+                            eraser_position = None
+                            last_eraser_position = None
+                            eraser_working_stroke = None
+                            end_board_event_group()
                     elif event.button.button == sdl2.SDL_BUTTON_LEFT and current_stroke:
                         commit_current_stroke()
+                    elif (
+                        event.button.button == sdl2.SDL_BUTTON_LEFT
+                        and cursor_editor_open
+                        and cursor_current_stroke
+                    ):
+                        commit_cursor_stroke()
                 elif event.type == sdl2.SDL_MOUSEMOTION:
                     x, y = event.motion.x, event.motion.y
                     if panning:
@@ -480,6 +948,28 @@ def main() -> int:
                         if eraser_active:
                             eraser_position = None
                             last_eraser_position = None
+                    elif cursor_eraser_active:
+                        if cursor_editor_board and presenter.inside_board(
+                            x, y, cursor_editor_board
+                        ):
+                            next_position = presenter.screen_to_board(x, y)
+                            start_position = cursor_eraser_previous or next_position
+                            cursor_eraser_working_stroke = (
+                                cursor_editor_board.erase_sweep(
+                                    start_position,
+                                    next_position,
+                                    max(1.0, cursor_brush_size / 2),
+                                    cursor_eraser_working_stroke,
+                                )
+                            )
+                            cursor_eraser_position = next_position
+                            cursor_eraser_previous = next_position
+                        else:
+                            cursor_eraser_position = None
+                            cursor_eraser_previous = None
+                    elif cursor_editor_open and cursor_current_stroke:
+                        if presenter.inside_board(x, y, cursor_editor_board):
+                            add_cursor_point(presenter.screen_to_board(x, y))
                     elif eraser_active:
                         if _eraser_area_contains(presenter, x, y):
                             next_position = presenter.screen_to_board(x, y)
@@ -500,14 +990,39 @@ def main() -> int:
                 latest_application_state = capture_application_state()
                 latest_window_state = latest_application_state["window"]
 
+            update_active_cursor()
+            display_board = cursor_editor_board if cursor_editor_open else board
+            display_filename = (
+                f"{cursor_state_title(selected_cursor_state)} cursor "
+                f"({CURSOR_ART_SIZE}x{CURSOR_ART_SIZE}, origin at center)"
+                if cursor_editor_open
+                else document_path.name
+            )
+            display_eraser_radius = (
+                max(1.0, cursor_brush_size / 2)
+                if cursor_editor_open and cursor_eraser_active
+                else eraser_radius
+            )
             presenter.render(
-                board,
-                document_path.name,
-                brush_size,
+                display_board,
+                display_filename,
+                cursor_brush_size if cursor_editor_open else brush_size,
                 brush_shape,
-                current_stroke,
-                eraser_position if eraser_active else None,
-                eraser_radius,
+                (
+                    cursor_current_stroke
+                    if cursor_editor_open
+                    else current_stroke
+                ),
+                (
+                    cursor_eraser_position
+                    if cursor_editor_open and cursor_eraser_active
+                    else eraser_position if eraser_active else None
+                ),
+                display_eraser_radius
+                if eraser_active or cursor_eraser_active
+                else None,
+                cursor_editor=cursor_editor_open,
+                cursor_description=cursor_state_description(selected_cursor_state),
             )
 
     except (RuntimeError, OSError, sqlite3.Error) as error:
@@ -520,6 +1035,8 @@ def main() -> int:
                     commit_current_stroke()
                 else:
                     board.add_stroke(current_stroke)
+            if cursor_current_stroke and "commit_cursor_stroke" in locals():
+                commit_cursor_stroke()
             if "end_board_event_group" in locals():
                 end_board_event_group()
             application_state = (
@@ -531,6 +1048,10 @@ def main() -> int:
         except Exception as error:
             print(f"Unable to save '{document_path}': {error}", file=sys.stderr)
         document.close()
+        if cursor_handles:
+            sdl2.SDL_SetCursor(sdl2.SDL_GetDefaultCursor())
+            for handle in cursor_handles.values():
+                sdl2.SDL_FreeCursor(handle)
         if presenter:
             presenter.close()
         if gl_context:
